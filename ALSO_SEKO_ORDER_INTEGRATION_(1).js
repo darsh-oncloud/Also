@@ -15,6 +15,7 @@ define(['N/search', 'N/record', 'N/log', 'N/runtime'], function (search, record,
 
     var PARENT_COMP_FIELD = 'custcol_item_parentcomp';
     var COMPONENT_PARENT_FIELD = 'custcol_parent_item';
+    var RELATED_COMPONENT_FIELD = 'custitem_related_components';
 
     var PC_PARENT = '1';
     var PC_COMPONENT = '2';
@@ -33,12 +34,13 @@ define(['N/search', 'N/record', 'N/log', 'N/runtime'], function (search, record,
     var STATUS_HOLD = '10';
 
     var SEKO_LOCATION_ID = '7';
-    // var IGNORE_ITEM_ID = '907';
 
     var IGNORE_ITEM_IDS = {
-      '907': true,
-      '909': true
+        '907': true,
+        '909': true
     };
+
+    var EPSILON = 0.00001;
 
     function getScriptSearchId() {
         var searchId = runtime.getCurrentScript().getParameter({
@@ -144,12 +146,11 @@ define(['N/search', 'N/record', 'N/log', 'N/runtime'], function (search, record,
             var merchLines = [];
             var targetByLineKey = {};
             var protectedByLineKey = {};
-            var minCommittedByParentItem = {};
+            var groupExportQtyByLineKey = {};
             var eligibleLineByLineKey = {};
             var countForHeaderByLineKey = {};
             var allowAddonStatusUpdate = false;
-            var allowAddonStatusUpdate = false;
-            var hasParentItemOnOrder = false;          
+            var hasParentItemOnOrder = false;
             var lineCount = soRec.getLineCount({ sublistId: 'item' });
             var i = 0;
 
@@ -215,7 +216,7 @@ define(['N/search', 'N/record', 'N/log', 'N/runtime'], function (search, record,
                 if (parentComp === PC_PARENT) {
                     hasParentItemOnOrder = true;
                 }
-              
+
                 eligibleLineByLineKey[lineUniqueKey] = true;
 
                 if (
@@ -254,8 +255,7 @@ define(['N/search', 'N/record', 'N/log', 'N/runtime'], function (search, record,
                     }
                     parentGroups[itemId].parentLines.push(lineObj);
 
-               // } else if (parentComp === PC_COMPONENT) {
-               } else if (parentComp === PC_COMPONENT || parentComp === PC_FILLER) {   
+                } else if (parentComp === PC_COMPONENT || parentComp === PC_FILLER) {
                     if (!parentItemId) {
                         addonLines.push(lineObj);
                     } else {
@@ -276,14 +276,20 @@ define(['N/search', 'N/record', 'N/log', 'N/runtime'], function (search, record,
                 }
             }
 
+            var relatedComponentsMap = getRelatedComponentsMap(Object.keys(parentGroups));
+
             var parentItemKey = '';
             for (parentItemKey in parentGroups) {
                 if (!parentGroups.hasOwnProperty(parentItemKey)) continue;
 
                 var grp = parentGroups[parentItemKey];
-                var groupEval = evaluateParentGroup(grp);
+                var groupEval = evaluateParentGroup(parentItemKey, grp, relatedComponentsMap[parentItemKey]);
 
-                minCommittedByParentItem[parentItemKey] = groupEval.minCommitted;
+                for (var exportKey in groupEval.exportQtyByLineKey) {
+                    if (groupEval.exportQtyByLineKey.hasOwnProperty(exportKey)) {
+                        groupExportQtyByLineKey[exportKey] = groupEval.exportQtyByLineKey[exportKey];
+                    }
+                }
 
                 if (groupEval.target === STATUS_READY || groupEval.target === STATUS_PARTIAL_READY) {
                     allowAddonStatusUpdate = true;
@@ -351,12 +357,6 @@ define(['N/search', 'N/record', 'N/log', 'N/runtime'], function (search, record,
                     line: i
                 }) || 0);
 
-                var currentItemId = String(soRec.getSublistValue({
-                    sublistId: 'item',
-                    fieldId: 'item',
-                    line: i
-                }) || '');
-
                 var currentParentItemId = String(soRec.getSublistValue({
                     sublistId: 'item',
                     fieldId: COMPONENT_PARENT_FIELD,
@@ -365,11 +365,13 @@ define(['N/search', 'N/record', 'N/log', 'N/runtime'], function (search, record,
 
                 var exportQtyToSet = currentCommittedQty;
 
-                if (currentParentComp === PC_PARENT) {
-                    exportQtyToSet = Number(minCommittedByParentItem[currentItemId] || 0);
-              //  } else if (currentParentComp === PC_COMPONENT) {
-                } else if (currentParentComp === PC_COMPONENT || currentParentComp === PC_FILLER) {  
-                    exportQtyToSet = Number(minCommittedByParentItem[currentParentItemId] || 0);
+                if (groupExportQtyByLineKey.hasOwnProperty(luk)) {
+                    // parent / component / filler line inside an evaluated bundle group
+                    exportQtyToSet = Number(groupExportQtyByLineKey[luk] || 0);
+                } else if (currentParentComp === PC_PARENT) {
+                    exportQtyToSet = 0;
+                } else if ((currentParentComp === PC_COMPONENT || currentParentComp === PC_FILLER) && currentParentItemId) {
+                    exportQtyToSet = 0;
                 } else {
                     exportQtyToSet = currentCommittedQty;
                 }
@@ -380,7 +382,7 @@ define(['N/search', 'N/record', 'N/log', 'N/runtime'], function (search, record,
                     line: i
                 }) || 0);
 
-                if (currentExportQty !== exportQtyToSet) {
+                if (!sameNumber(currentExportQty, exportQtyToSet)) {
                     soRec.setSublistValue({
                         sublistId: 'item',
                         fieldId: EXPORT_QTY_FIELD,
@@ -457,7 +459,8 @@ define(['N/search', 'N/record', 'N/log', 'N/runtime'], function (search, record,
 
                 log.audit('SO SAVED', {
                     soId: soId,
-                    saveId: saveId
+                    saveId: saveId,
+                    newBodyStatus: newBodyStatus
                 });
             } else {
                 log.debug('NO CHANGES', {
@@ -516,11 +519,8 @@ define(['N/search', 'N/record', 'N/log', 'N/runtime'], function (search, record,
                     line: i
                 }) || '');
 
-                // if (itemId === IGNORE_ITEM_ID) {
-                //     continue;
-                // }
                 if (isIgnoredItem(itemId)) {
-                   continue;
+                    continue;
                 }
 
                 var qty = Number(toRec.getSublistValue({
@@ -637,54 +637,223 @@ define(['N/search', 'N/record', 'N/log', 'N/runtime'], function (search, record,
         }
     }
 
-    function evaluateParentGroup(grp) {
+    /*
+     * Looks up custitem_related_components for every parent item on the order.
+     * Returns { parentItemId: ['childId1', 'childId2', ...] }
+     */
+    function getRelatedComponentsMap(parentItemIds) {
+        var map = {};
+
+        if (!parentItemIds || !parentItemIds.length) {
+            return map;
+        }
+
+        search.create({
+            type: search.Type.ITEM,
+            filters: [
+                ['internalid', 'anyof', parentItemIds]
+            ],
+            columns: [
+                'internalid',
+                RELATED_COMPONENT_FIELD
+            ]
+        }).run().each(function (result) {
+            var parentId = String(result.getValue({ name: 'internalid' }) || '');
+            var childValue = String(result.getValue({ name: RELATED_COMPONENT_FIELD }) || '');
+            var children = [];
+
+            if (childValue) {
+                var arr = childValue.split(',');
+                for (var c = 0; c < arr.length; c++) {
+                    var childId = String(arr[c]).replace(/\s+/g, '');
+                    if (childId) {
+                        children.push(childId);
+                    }
+                }
+            }
+
+            if (parentId) {
+                map[parentId] = children;
+            }
+
+            return true;
+        });
+
+        return map;
+    }
+
+    /*
+     * Evaluates one bundle (parent item) on the order.
+     *
+     * Handles:
+     * - One parent line with qty N and one component line per child with qty N
+     * - One parent line with qty N and split component lines (1 + 1 ...)
+     * - Multiple parent lines of the same item (qty 1 + qty 1)
+     *
+     * Logic:
+     * - Total parent qty = sum of all parent lines for this parent item
+     * - Component and filler lines are totalled per child item
+     * - Every related component must be on the order with total qty >= parent qty
+     * - Complete bundles committed = min over child items of floor(committed / perUnit)
+     *   where perUnit = child total qty / parent total qty
+     * - Ready if complete bundles (committed + fulfilled) cover the full parent qty,
+     *   Partial Ready if at least one complete bundle is committed
+     * - Export qty is spread across the actual lines for the committed bundle count
+     */
+    function evaluateParentGroup(parentItemId, grp, relatedComponentIds) {
         var result = {
             target: '',
-            minCommitted: 0,
-            minAvailable: 0
+            bundlesCommitted: 0,
+            exportQtyByLineKey: {}
         };
+
+        var i = 0;
 
         if (!grp || !grp.parentLines || !grp.componentLines) {
             return result;
         }
 
+        // default export qty 0 for every line in the group
+        for (i = 0; i < grp.parentLines.length; i++) {
+            result.exportQtyByLineKey[String(grp.parentLines[i].lineUniqueKey)] = 0;
+        }
+        for (i = 0; i < grp.componentLines.length; i++) {
+            result.exportQtyByLineKey[String(grp.componentLines[i].lineUniqueKey)] = 0;
+        }
+
         if (grp.parentLines.length === 0 || grp.componentLines.length === 0) {
-            result.minCommitted = 0;
-            result.minAvailable = 0;
             return result;
         }
 
-        if (grp.componentLines.filter(function(line) { return line.parentComp === PC_COMPONENT; }).length !== 3) return result;
-      
-        var parentQty = Number(grp.parentLines[0].qty || 0);
-        var minCommitted = null;
-        var minAvailable = null;
-        var i = 0;
+        var parentQty = 0;
+        for (i = 0; i < grp.parentLines.length; i++) {
+            parentQty += Number(grp.parentLines[i].qty || 0);
+        }
 
+        if (parentQty <= 0) {
+            return result;
+        }
+
+        // total component / filler lines per child item
+        var children = {};
         for (i = 0; i < grp.componentLines.length; i++) {
-            var child = grp.componentLines[i];
-            var childCommitted = Number(child.qtyCommitted || 0);
-            var childAvailable = Number(child.qtyCommitted || 0) + Number(child.qtyFulfilled || 0);
+            var line = grp.componentLines[i];
+            var childKey = String(line.itemId);
 
-            if (minCommitted === null || childCommitted < minCommitted) {
-                minCommitted = childCommitted;
+            if (!children[childKey]) {
+                children[childKey] = {
+                    itemId: childKey,
+                    parentComp: line.parentComp,
+                    qty: 0,
+                    committed: 0,
+                    fulfilled: 0,
+                    lines: []
+                };
             }
 
-            if (minAvailable === null || childAvailable < minAvailable) {
-                minAvailable = childAvailable;
+            children[childKey].qty += Number(line.qty || 0);
+            children[childKey].committed += Number(line.qtyCommitted || 0);
+            children[childKey].fulfilled += Number(line.qtyFulfilled || 0);
+            children[childKey].lines.push(line);
+        }
+
+        // completeness check: every related component must be present for the full parent qty
+        if (!relatedComponentIds || !relatedComponentIds.length) {
+            log.debug('BUNDLE SKIPPED - NO RELATED COMPONENTS SETUP', {
+                parentItemId: parentItemId
+            });
+            return result;
+        }
+
+        for (i = 0; i < relatedComponentIds.length; i++) {
+            var requiredChild = children[String(relatedComponentIds[i])];
+
+            if (!requiredChild || requiredChild.qty + EPSILON < parentQty) {
+                log.debug('BUNDLE INCOMPLETE ON ORDER', {
+                    parentItemId: parentItemId,
+                    parentQty: parentQty,
+                    missingOrShortChild: relatedComponentIds[i],
+                    childQtyOnOrder: requiredChild ? requiredChild.qty : 0
+                });
+                return result;
             }
         }
 
-        result.minCommitted = Number(minCommitted || 0);
-        result.minAvailable = Number(minAvailable || 0);
+        // complete bundles that can ship now / are covered overall
+        var bundlesCommitted = parentQty;
+        var bundlesAvailable = parentQty;
 
-        if (result.minCommitted > 0) {
-            if (result.minAvailable >= parentQty) {
+        for (var cKey in children) {
+            if (!children.hasOwnProperty(cKey)) continue;
+
+            var child = children[cKey];
+            var perUnit = child.qty / parentQty;
+
+            if (perUnit <= 0) {
+                continue;
+            }
+
+            var childBundlesCommitted = Math.floor((child.committed / perUnit) + EPSILON);
+            var childBundlesAvailable = Math.floor(((child.committed + child.fulfilled) / perUnit) + EPSILON);
+
+            if (childBundlesCommitted < bundlesCommitted) {
+                bundlesCommitted = childBundlesCommitted;
+            }
+
+            if (childBundlesAvailable < bundlesAvailable) {
+                bundlesAvailable = childBundlesAvailable;
+            }
+        }
+
+        result.bundlesCommitted = bundlesCommitted;
+
+        if (bundlesCommitted > 0) {
+            if (bundlesAvailable + EPSILON >= parentQty) {
                 result.target = STATUS_READY;
             } else {
                 result.target = STATUS_PARTIAL_READY;
             }
         }
+
+        // export qty - parent lines: spread committed bundle count across parent lines
+        var remainingParent = bundlesCommitted;
+        for (i = 0; i < grp.parentLines.length; i++) {
+            var pLine = grp.parentLines[i];
+            var pOpen = Math.max(Number(pLine.qty || 0) - Number(pLine.qtyFulfilled || 0), 0);
+            var pTake = Math.min(pOpen, remainingParent);
+
+            result.exportQtyByLineKey[String(pLine.lineUniqueKey)] = pTake;
+            remainingParent -= pTake;
+        }
+
+        // export qty - component / filler lines: spread needed qty per child across its lines
+        for (var eKey in children) {
+            if (!children.hasOwnProperty(eKey)) continue;
+
+            var eChild = children[eKey];
+            var needed = bundlesCommitted * (eChild.qty / parentQty);
+
+            for (i = 0; i < eChild.lines.length; i++) {
+                var cLine = eChild.lines[i];
+                var cTake = Math.min(Number(cLine.qtyCommitted || 0), needed);
+
+                if (cTake < 0) {
+                    cTake = 0;
+                }
+
+                result.exportQtyByLineKey[String(cLine.lineUniqueKey)] = cTake;
+                needed -= cTake;
+            }
+        }
+
+        log.debug('BUNDLE EVALUATED', {
+            parentItemId: parentItemId,
+            parentQty: parentQty,
+            bundlesCommitted: bundlesCommitted,
+            bundlesAvailable: bundlesAvailable,
+            target: result.target,
+            exportQtyByLineKey: JSON.stringify(result.exportQtyByLineKey)
+        });
 
         return result;
     }
@@ -719,13 +888,9 @@ define(['N/search', 'N/record', 'N/log', 'N/runtime'], function (search, record,
             return false;
         }
 
-        // if (String(itemId || '') === IGNORE_ITEM_ID) {
-        //     return false;
-        // }
-
-       if (isIgnoredItem(itemId)) {
-           return false;
-       }
+        if (isIgnoredItem(itemId)) {
+            return false;
+        }
 
         return true;
     }
@@ -753,6 +918,14 @@ define(['N/search', 'N/record', 'N/log', 'N/runtime'], function (search, record,
         return '';
     }
 
+    function sameNumber(num1, num2) {
+        return Math.abs(Number(num1 || 0) - Number(num2 || 0)) < EPSILON;
+    }
+
+    function isIgnoredItem(itemId) {
+        return IGNORE_ITEM_IDS[String(itemId || '')] === true;
+    }
+
     function summarize(summary) {
         log.audit('SUMMARY', {
             usage: summary.usage,
@@ -776,10 +949,6 @@ define(['N/search', 'N/record', 'N/log', 'N/runtime'], function (search, record,
             return true;
         });
     }
-
-    function isIgnoredItem(itemId) {
-         return IGNORE_ITEM_IDS[String(itemId || '')] === true;
-         }
 
     return {
         getInputData: getInputData,
